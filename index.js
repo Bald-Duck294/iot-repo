@@ -1,17 +1,25 @@
 import express from "express";
 import pg from "pg";
-import "dotenv/config";
+import dotenv from "dotenv";
 import path from "path";
 import { fileURLToPath } from "url";
 import { createV2Router } from "./v2/routes.js";
 
-console.log("🔍 Checking environment variables...");
-console.log("DATABASE_URL:", process.env.DATABASE_URL);
-// Grab the URL from the environment (with cloud fallback if Vercel env is unset)
-let dbUrl = (process.env.DATABASE_URL || "postgresql://app_user:npg_Bu2OiV9NMXeR@34.93.127.187:5432/safai_pg").trim();
-
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// Load .env from iot-repo/.env or parent workspace ../.env
+dotenv.config({
+  path: [path.resolve(__dirname, ".env"), path.resolve(__dirname, "../.env")],
+});
+
+console.log("🔍 Checking environment variables...");
+console.log("DATABASE_URL loaded:", Boolean(process.env.DATABASE_URL));
+// Grab the URL from the environment
+let dbUrl = process.env.DATABASE_URL?.trim();
+if (!dbUrl) {
+  throw new Error("DATABASE_URL environment variable is not set");
+}
 
 const { Pool } = pg;
 const app = express();
@@ -258,8 +266,8 @@ app.get("/api/odor/context/:timestamp", async (req, res) => {
 });
 // ==========================================
 // Server Startup
-// ==========================================
-const PORT = process.env.PORT || 3000;
+// =========================================
+const PORT = process.env.PORT || 3005;
 
 app.listen(PORT, () => {
   console.log(`🚀 Server is running on http://localhost:${PORT}`);

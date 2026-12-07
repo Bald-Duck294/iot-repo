@@ -6,6 +6,29 @@ import express from "express";
  */
 export function createV2Router(pool) {
   const router = express.Router();
+  let wifiTableInitPromise = null;
+
+  function ensureWifiConfigTable() {
+    if (!wifiTableInitPromise) {
+      wifiTableInitPromise = pool
+        .query(`
+          CREATE TABLE IF NOT EXISTS device_wifi_config (
+            device_id TEXT PRIMARY KEY,
+            wifi_ssid TEXT NOT NULL,
+            wifi_password TEXT NOT NULL DEFAULT '',
+            config_version INTEGER NOT NULL DEFAULT 1,
+            applied_version INTEGER NOT NULL DEFAULT 0,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            applied_at TIMESTAMPTZ
+          );
+        `)
+        .catch((err) => {
+          wifiTableInitPromise = null;
+          throw err;
+        });
+    }
+    return wifiTableInitPromise;
+  }
 
   // ==========================================
   // GET: Health / Status
@@ -38,6 +61,7 @@ export function createV2Router(pool) {
         h2s_alarm,
         fan_running,
         wifi_rssi,
+        wifi_config_version,
       } = req.body;
 
       // Validation
@@ -128,12 +152,57 @@ export function createV2Router(pool) {
 
       const result = await pool.query(query, values);
 
+      // Check for dynamic WiFi configuration updates for this device
+      let wifiUpdate = null;
+      try {
+        await ensureWifiConfigTable();
+        const cleanDeviceId = String(device_id);
+        const reportedVersion = Number.isInteger(Number(wifi_config_version))
+          ? parseInt(wifi_config_version, 10)
+          : null;
+
+        if (reportedVersion !== null && reportedVersion > 0) {
+          await pool.query(
+            `UPDATE device_wifi_config
+             SET applied_version = GREATEST(applied_version, $2),
+                 applied_at = CASE WHEN $2 > applied_version THEN NOW() ELSE applied_at END
+             WHERE device_id = $1;`,
+            [cleanDeviceId, reportedVersion]
+          );
+        }
+
+        const wifiRes = await pool.query(
+          `SELECT wifi_ssid, wifi_password, config_version, applied_version
+           FROM device_wifi_config
+           WHERE device_id = $1;`,
+          [cleanDeviceId]
+        );
+
+        if (wifiRes.rows.length > 0) {
+          const cfg = wifiRes.rows[0];
+          const needsUpdate =
+            cfg.config_version > cfg.applied_version &&
+            (reportedVersion === null || cfg.config_version > reportedVersion);
+
+          if (needsUpdate) {
+            wifiUpdate = {
+              version: cfg.config_version,
+              ssid: cfg.wifi_ssid,
+              password: cfg.wifi_password,
+            };
+          }
+        }
+      } catch (wifiErr) {
+        console.warn("⚠️ [API v2] WiFi config check skipped:", wifiErr.message);
+      }
+
       console.log(`📡 [API v2] Ingested packet from ${device_id} | NH3: ${nh3_raw} | H2S: ${h2s_raw}`);
 
       return res.status(201).json({
         success: true,
         message: "Reading saved successfully (v2)",
         data: result.rows[0],
+        ...(wifiUpdate ? { wifi_update: wifiUpdate } : {}),
       });
     } catch (error) {
       console.error("❌ [API v2] Error saving reading:", error);
@@ -271,6 +340,112 @@ export function createV2Router(pool) {
       });
     } catch (error) {
       console.error("❌ [API v2] Error fetching devices:", error);
+      return res.status(500).json({
+        success: false,
+        message: "Internal Server Error",
+        error: error.message,
+      });
+    }
+  });
+
+  // ==========================================
+  // GET: Fetch Dynamic WiFi Config Status
+  // ==========================================
+  router.get("/wifi-config", async (req, res) => {
+    try {
+      await ensureWifiConfigTable();
+      const deviceId = String(req.query.device_id || "TOILET_MONITOR_01").trim();
+
+      const result = await pool.query(
+        `SELECT device_id, wifi_ssid, (wifi_password <> '') AS has_password,
+                config_version, applied_version, updated_at, applied_at
+         FROM device_wifi_config
+         WHERE device_id = $1;`,
+        [deviceId]
+      );
+
+      if (result.rows.length === 0) {
+        return res.status(200).json({
+          success: true,
+          data: null,
+        });
+      }
+
+      const row = result.rows[0];
+      return res.status(200).json({
+        success: true,
+        data: {
+          ...row,
+          pending: row.config_version > row.applied_version,
+        },
+      });
+    } catch (error) {
+      console.error("❌ [API v2] Error fetching WiFi config:", error);
+      return res.status(500).json({
+        success: false,
+        message: "Internal Server Error",
+        error: error.message,
+      });
+    }
+  });
+
+  // ==========================================
+  // POST: Save Dynamic WiFi Config for Device
+  // ==========================================
+  router.post("/wifi-config", async (req, res) => {
+    try {
+      await ensureWifiConfigTable();
+      const deviceId = String(req.body.device_id || "TOILET_MONITOR_01").trim();
+      const wifiSsid = typeof req.body.wifi_ssid === "string" ? req.body.wifi_ssid.trim() : "";
+      const wifiPassword = typeof req.body.wifi_password === "string" ? req.body.wifi_password : "";
+
+      if (!deviceId) {
+        return res.status(400).json({
+          success: false,
+          error: "Missing required field: device_id",
+        });
+      }
+
+      if (!wifiSsid) {
+        return res.status(400).json({
+          success: false,
+          error: "WiFi SSID cannot be empty",
+        });
+      }
+
+      if (wifiSsid.length > 32) {
+        return res.status(400).json({
+          success: false,
+          error: "WiFi SSID must be 32 characters or fewer",
+        });
+      }
+
+      const result = await pool.query(
+        `INSERT INTO device_wifi_config (device_id, wifi_ssid, wifi_password, config_version, applied_version, updated_at)
+         VALUES ($1, $2, $3, 1, 0, NOW())
+         ON CONFLICT (device_id) DO UPDATE SET
+           wifi_ssid = EXCLUDED.wifi_ssid,
+           wifi_password = EXCLUDED.wifi_password,
+           config_version = device_wifi_config.config_version + 1,
+           updated_at = NOW()
+         RETURNING device_id, wifi_ssid, (wifi_password <> '') AS has_password,
+                   config_version, applied_version, updated_at, applied_at;`,
+        [deviceId, wifiSsid, wifiPassword]
+      );
+
+      const row = result.rows[0];
+      console.log(`📶 [API v2] Queued WiFi update v${row.config_version} for ${deviceId} (SSID: ${wifiSsid})`);
+
+      return res.status(200).json({
+        success: true,
+        message: `WiFi configuration queued (v${row.config_version})`,
+        data: {
+          ...row,
+          pending: row.config_version > row.applied_version,
+        },
+      });
+    } catch (error) {
+      console.error("❌ [API v2] Error saving WiFi config:", error);
       return res.status(500).json({
         success: false,
         message: "Internal Server Error",

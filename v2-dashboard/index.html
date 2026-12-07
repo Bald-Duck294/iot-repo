@@ -337,6 +337,106 @@
       transform: translateY(0);
       opacity: 1;
     }
+
+    /* Dynamic WiFi Config Panel */
+    .wifi-panel {
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      border-radius: 14px;
+      padding: 20px 22px;
+      margin-bottom: 28px;
+    }
+
+    .wifi-panel-header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    .wifi-panel-title {
+      font-size: 1.05rem;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .wifi-form {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 14px;
+      align-items: end;
+    }
+
+    .form-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .form-group label {
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+
+    .form-input {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--card-border);
+      background: #0b1120;
+      color: var(--text-main);
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.85rem;
+      outline: none;
+      transition: border-color 0.2s;
+    }
+
+    .form-input:focus {
+      border-color: var(--accent-cyan);
+    }
+
+    .password-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .password-wrap .form-input {
+      padding-right: 64px;
+    }
+
+    .btn-toggle-pw {
+      position: absolute;
+      right: 8px;
+      background: rgba(31, 41, 61, 0.8);
+      color: var(--text-muted);
+      border: 1px solid var(--card-border);
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 0.72rem;
+      font-weight: 600;
+    }
+
+    .btn-toggle-pw:hover {
+      color: var(--text-main);
+    }
+
+    .wifi-meta {
+      margin-top: 12px;
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+    }
   </style>
 </head>
 <body>
@@ -450,6 +550,46 @@
           <span class="metric-unit">dBm</span>
         </div>
         <div class="card-footer" id="rssi-footer">ESP32 Station Mode</div>
+      </div>
+    </div>
+
+    <!-- Dynamic WiFi Configuration Panel -->
+    <div class="wifi-panel">
+      <div class="wifi-panel-header">
+        <div class="wifi-panel-title">
+          <span>Dynamic WiFi Configuration</span>
+          <span class="badge badge-idle" id="wifi-sync-badge">NOT CONFIGURED</span>
+        </div>
+        <span style="font-size: 0.8rem; color: var(--text-muted);">
+          Changes are pushed to the ESP32 on its next telemetry packet (every 10s).
+        </span>
+      </div>
+
+      <form class="wifi-form" onsubmit="saveWifiConfig(event)">
+        <div class="form-group">
+          <label for="wifi-device-id">Device ID</label>
+          <input type="text" id="wifi-device-id" class="form-input" value="TOILET_MONITOR_01" required />
+        </div>
+        <div class="form-group">
+          <label for="wifi-ssid">WiFi Name (SSID)</label>
+          <input type="text" id="wifi-ssid" class="form-input" placeholder="Enter WiFi SSID" maxlength="32" required />
+        </div>
+        <div class="form-group">
+          <label for="wifi-password">WiFi Password</label>
+          <div class="password-wrap">
+            <input type="password" id="wifi-password" class="form-input" placeholder="Enter WiFi Password" />
+            <button type="button" class="btn-toggle-pw" id="btn-toggle-pw" onclick="togglePasswordVisibility()">Show</button>
+          </div>
+        </div>
+        <div class="form-group">
+          <button type="submit" class="btn-primary" id="btn-save-wifi" style="padding: 10px 18px; width: 100%;">
+            Save &amp; Push to Device
+          </button>
+        </div>
+      </form>
+
+      <div class="wifi-meta" id="wifi-meta">
+        <span>No remote WiFi profile saved yet.</span>
       </div>
     </div>
 
@@ -713,6 +853,99 @@
       }
     }
 
+    function togglePasswordVisibility() {
+      const input = document.getElementById('wifi-password');
+      const btn = document.getElementById('btn-toggle-pw');
+      if (input.type === 'password') {
+        input.type = 'text';
+        btn.textContent = 'Hide';
+      } else {
+        input.type = 'password';
+        btn.textContent = 'Show';
+      }
+    }
+
+    async function fetchWifiConfig() {
+      const deviceId = (document.getElementById('wifi-device-id')?.value || TARGET_DEVICE_ID).trim();
+      try {
+        const res = await fetch(`/api/v2/wifi-config?device_id=${encodeURIComponent(deviceId)}`);
+        const json = await res.json();
+        const badge = document.getElementById('wifi-sync-badge');
+        const meta = document.getElementById('wifi-meta');
+        const ssidInput = document.getElementById('wifi-ssid');
+
+        if (!json.success || !json.data) {
+          badge.className = 'badge badge-idle';
+          badge.textContent = 'NOT CONFIGURED';
+          meta.innerHTML = '<span>No remote WiFi profile saved yet. Device uses its local/saved credentials.</span>';
+          return;
+        }
+
+        const cfg = json.data;
+        if (document.activeElement !== ssidInput && !ssidInput.value) {
+          ssidInput.value = cfg.wifi_ssid || '';
+        }
+
+        if (cfg.pending) {
+          badge.className = 'badge badge-warn';
+          badge.textContent = `PENDING PUSH (v${cfg.config_version})`;
+        } else {
+          badge.className = 'badge badge-ok';
+          badge.textContent = `SYNCED (v${cfg.applied_version})`;
+        }
+
+        const updatedStr = cfg.updated_at ? new Date(cfg.updated_at).toLocaleString() : '--';
+        const appliedStr = cfg.applied_at ? new Date(cfg.applied_at).toLocaleString() : 'Waiting for device...';
+        meta.innerHTML = `
+          <span>Active Target SSID: <strong>${cfg.wifi_ssid}</strong></span>
+          <span>Updated: ${updatedStr} | Applied on ESP32: ${appliedStr}</span>
+        `;
+      } catch (err) {
+        console.error('WiFi config fetch error:', err);
+      }
+    }
+
+    async function saveWifiConfig(event) {
+      event.preventDefault();
+      const deviceId = document.getElementById('wifi-device-id').value.trim();
+      const wifiSsid = document.getElementById('wifi-ssid').value.trim();
+      const wifiPassword = document.getElementById('wifi-password').value;
+      const btn = document.getElementById('btn-save-wifi');
+
+      if (!wifiSsid) {
+        showToast('❌ Please enter a WiFi SSID');
+        return;
+      }
+
+      btn.disabled = true;
+      btn.textContent = 'Saving...';
+
+      try {
+        const res = await fetch('/api/v2/wifi-config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            device_id: deviceId,
+            wifi_ssid: wifiSsid,
+            wifi_password: wifiPassword
+          })
+        });
+        const json = await res.json();
+        if (json.success) {
+          showToast(`📶 ${json.message} — ESP32 will switch on next packet`);
+          document.getElementById('wifi-password').value = '';
+          fetchWifiConfig();
+        } else {
+          showToast('❌ ' + (json.error || 'Failed to save WiFi config'));
+        }
+      } catch (err) {
+        showToast('❌ Network error: ' + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Save & Push to Device';
+      }
+    }
+
     // Display dynamic current endpoint URL
     const endpointEl = document.getElementById('endpoint-url');
     if (endpointEl) {
@@ -722,9 +955,11 @@
     // Start auto-polling
     pollLatest();
     fetchHistory();
+    fetchWifiConfig();
     pollInterval = setInterval(() => {
       pollLatest();
       fetchHistory();
+      fetchWifiConfig();
     }, 3000);
   </script>
 </body>
